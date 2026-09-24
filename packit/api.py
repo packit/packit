@@ -14,6 +14,7 @@ import os
 import re
 import tempfile
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from distutils.dir_util import copy_tree
 from importlib.metadata import PackageNotFoundError, version
@@ -45,13 +46,28 @@ from packit.actions import ActionName
 from packit.base_git import PackitRepositoryBase
 from packit.config import Config, PackageConfig, RunCommandType
 from packit.config.aliases import get_branches
-from packit.config.common_package_config import MockBootstrapSetup, MultiplePackages
-from packit.config.package_config import find_packit_yaml, load_packit_yaml
+from packit.config.common_package_config import (
+    MockBootstrapSetup,
+    MultiplePackages,
+)
+from packit.config.job_config import (
+    JobConfig,
+    JobConfigTriggerType,
+    JobConfigView,
+    JobType,
+)
+from packit.config.package_config import (
+    find_packit_yaml,
+    get_local_package_config,
+    get_package_config_from_repo,
+    load_packit_yaml,
+)
 from packit.config.package_config_validator import PackageConfigValidator
 from packit.constants import (
     BUGZILLA_HOSTNAME,
     BUGZILLA_URL,
     COMMIT_ACTION_DIVIDER,
+    CONFIG_FILE_NAMES,
     DEFAULT_BODHI_UPDATE_TYPE,
     DISTRO_DIR,
     FROM_DIST_GIT_TOKEN,
@@ -59,6 +75,7 @@ from packit.constants import (
     RELEASE_MONITORING_PROJECT_URL,
     REPO_NOT_PRISTINE_HINT,
     SYNC_RELEASE_DEFAULT_COMMIT_DESCRIPTION,
+    SYNC_RELEASE_PR_CHANGED_CONFIG_NOTE,
     SYNC_RELEASE_PR_CHECKLIST,
     SYNC_RELEASE_PR_DESCRIPTION,
     SYNC_RELEASE_PR_FORCE_PUSH_WARNING,
@@ -66,12 +83,15 @@ from packit.constants import (
     SYNC_RELEASE_PR_GITLAB_CLONE_INSTRUCTIONS,
     SYNC_RELEASE_PR_KOJI_NOTE,
     SYNC_RELEASE_PR_PAGURE_CLONE_INSTRUCTIONS,
+    SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
+    SYNC_RELEASE_PR_UNKNOWN_STEPS_NOTE,
     SYNCING_NOTE,
 )
 from packit.copr_helper import CoprHelper
 from packit.distgit import DistGit
 from packit.exceptions import (
     PackitCommandFailedError,
+    PackitConfigException,
     PackitCoprException,
     PackitException,
     PackitFailedToCreateRPMException,
@@ -108,6 +128,24 @@ from packit.utils.versions import compare_versions
 from packit.vm_image_build import ImageBuilder
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _JobOutcome:
+    """
+    Conditions under which a Koji build or Bodhi update job runs
+    after a PR is merged.
+
+    Attributes:
+        conditions: Conditions that must hold for the job to run,
+            empty if it runs unconditionally.
+        uncertain: Whether the job depends on a group membership
+            that can't be checked here.
+    """
+
+    conditions: list[str] = field(default_factory=list)
+    uncertain: bool = False
+
 
 git.Git.GIT_PYTHON_TRACE = "full"
 
@@ -1276,6 +1314,7 @@ The first dist-git commit to be synced is '{short_hash}'.
                     upstream_tag=upstream_tag,
                     release_monitoring_project_id=release_monitoring_project_id,
                     resolved_bugs=resolved_bugs,
+                    dist_git_branch=dist_git_branch,
                 )
                 pr_instructions = (
                     f"\n---\n\n{self.get_pr_instructions(local_pr_branch=local_pr_branch)}\n"
@@ -1341,9 +1380,17 @@ The first dist-git commit to be synced is '{short_hash}'.
                         pr_title = (
                             title or f"Update {ff_branch} to upstream release {version}"
                         )
+                        # the jobs run after the merge depend on the target branch,
+                        # so the description has to be computed for each branch
+                        ff_pr_description = self.get_pr_description(
+                            upstream_tag=upstream_tag,
+                            release_monitoring_project_id=release_monitoring_project_id,
+                            resolved_bugs=resolved_bugs,
+                            dist_git_branch=ff_branch,
+                        )
                         ff_prs[ff_branch] = self.create_or_update_pr(
                             pr_title=pr_title,
-                            pr_description=f"{pr_description}{pr_instructions}{footer}",
+                            pr_description=f"{ff_pr_description}{pr_instructions}{footer}",
                             target_branch=ff_branch,
                             repo=self.dg,
                         )
@@ -1405,6 +1452,7 @@ The first dist-git commit to be synced is '{short_hash}'.
         upstream_tag: str,
         release_monitoring_project_id: Optional[int] = None,
         resolved_bugs: Optional[list[str]] = None,
+        dist_git_branch: Optional[str] = None,
     ) -> str:
         """
         Get the description used in pull requests for syncing release.
@@ -1456,11 +1504,363 @@ The first dist-git commit to be synced is '{short_hash}'.
             else ""
         )
 
+        automatic_steps_info = self._get_automatic_steps_info(
+            dist_git_branch or self.dg.local_project.git_project.default_branch,
+        )
+
         return SYNC_RELEASE_PR_DESCRIPTION.format(
             upstream_tag_info=tag_info,
             upstream_commit_info=commit_info,
             release_monitoring_info=release_monitoring_info,
             resolved_bugzillas_info=resolved_bugzillas_info,
+            automatic_steps_info=automatic_steps_info,
+        )
+
+    def _get_job_views(self, package_config) -> list:
+        """
+        Get the jobs relevant to the current package.
+
+        A job can reference multiple packages (monorepo), so it is split into
+        per-package views and only the views of the current package are kept.
+        """
+        if isinstance(package_config, JobConfig):
+            return [package_config]
+
+        if not hasattr(package_config, "get_job_views"):
+            return getattr(package_config, "jobs", None) or []
+
+        current_package = getattr(self.package_config, "downstream_package_name", None)
+        return [
+            job
+            for job in package_config.get_job_views()
+            if not isinstance(job, JobConfigView)
+            or current_package is None
+            or job.downstream_package_name == current_package
+        ]
+
+    def _get_pr_changed_files(self) -> Optional[set[str]]:
+        """
+        Get the files changed by the PR commit.
+
+        Returns:
+            Paths of the changed files, None if they could not be determined.
+        """
+        try:
+            diffs = get_commit_diff(self.dg.local_project.git_repo.head.commit)
+        except (git.GitError, ValueError):
+            logger.debug("Could not get the changes of the PR commit.", exc_info=True)
+            return None
+        # a_path is None for added files, b_path for deleted ones
+        return {path for d in diffs for path in (d.a_path, d.b_path) if path}
+
+    def _get_post_merge_package_config(
+        self,
+        target_branch: str,
+        default_branch: str,
+    ) -> Optional[PackageConfig]:
+        """
+        Load the Packit config that will be used after the PR is merged.
+
+        packit-service reads the Koji/Bodhi jobs from the default dist-git
+        branch only, configs on other branches are ignored:
+
+        - If the PR targets the default branch, the branch will contain the PR
+          commit after the merge (fast-forward PRs merge the very same commit),
+          so the config is loaded from the dist-git working directory. This
+          includes any changes of the config done in the PR.
+        - Otherwise, the config is loaded from the default branch
+          of the dist-git repository.
+
+        Args:
+            target_branch: Dist-git branch the PR is created against.
+            default_branch: Default dist-git branch.
+
+        Returns:
+            Package config, None if there is no Packit config.
+
+        Raises:
+            PackitConfigException: If the config is missing locally or is invalid.
+        """
+        # Do not use `self.dg.downstream_config`: it is cached before
+        # the files are synced, so it would not contain the PR's changes.
+        if target_branch == default_branch:
+            return get_local_package_config(
+                self.dg.local_project.working_dir,
+                repo_name=self.dg.local_project.repo_name,
+            )
+        return get_package_config_from_repo(
+            self.dg.local_project.git_project,
+            ref=default_branch,
+        )
+
+    def _get_jobs_to_evaluate(
+        self,
+        target_branch: str,
+        default_branch: str,
+    ) -> Optional[list]:
+        """
+        Get the jobs that will be used after the PR is merged.
+
+        Args:
+            target_branch: Dist-git branch the PR is created against.
+            default_branch: Default dist-git branch.
+
+        Returns:
+            Jobs from the default dist-git branch config, empty list if there
+            is no valid config (Packit won't run any jobs), None if the config
+            could not be retrieved.
+        """
+        try:
+            package_config = self._get_post_merge_package_config(
+                target_branch,
+                default_branch,
+            )
+        except PackitConfigException:
+            logger.debug(
+                "No valid Packit config in the default dist-git branch.",
+                exc_info=True,
+            )
+            return []
+        except Exception:
+            # The description is informative only, don't fail the sync
+            # because of e.g. an API error.
+            logger.warning(
+                "Could not get the Packit config of the default dist-git branch.",
+                exc_info=True,
+            )
+            return None
+
+        return self._get_job_views(package_config) if package_config else []
+
+    @staticmethod
+    def _format_labels(labels: list[str]) -> str:
+        return ", ".join(f"`{label}`" for label in labels)
+
+    def _get_koji_label_condition(self, job) -> Optional[str]:
+        """
+        Describe the label requirements of a Koji build job, mirroring
+        packit-service: the job runs if any of the `present` labels and none
+        of the `absent` labels are on the PR.
+
+        Returns:
+            None if the job has no label requirements, condition otherwise.
+        """
+        present = job.require.label.present
+        absent = job.require.label.absent
+        conditions = []
+        if present:
+            conditions.append(
+                f"any of the labels {self._format_labels(present)} is present",
+            )
+        if absent:
+            conditions.append(
+                f"none of the labels {self._format_labels(absent)} is present",
+            )
+        return f"{' and '.join(conditions)} on this PR" if conditions else None
+
+    @staticmethod
+    def _has_unexpanded_entries(allowed: Optional[list[str]]) -> bool:
+        """
+        Check whether an allow-list contains groups (`@group`) or aliases
+        (`all_admins`, `all_committers`), which are not expanded here.
+        """
+        return any(
+            entry.startswith("@") or entry in ("all_admins", "all_committers")
+            for entry in allowed or []
+        )
+
+    def _get_job_outcome(
+        self,
+        job,
+        allowed: Optional[list[str]],
+        allowed_option: str,
+        label_condition: Optional[str] = None,
+    ) -> Optional[_JobOutcome]:
+        """
+        Get the conditions a Koji build or Bodhi update job runs under,
+        apart from its trigger and branches.
+
+        Args:
+            job: Koji build or Bodhi update job.
+            allowed: `allowed_pr_authors` or `allowed_builders` of the job.
+            allowed_option: Name of that option, used in the description.
+            label_condition: Label requirements of the job, if any.
+
+        Returns:
+            None if the job won't run, its outcome otherwise.
+        """
+        outcome = _JobOutcome()
+        if label_condition:
+            outcome.conditions.append(label_condition)
+        if self.config.fas_user not in (allowed or []):
+            if not self._has_unexpanded_entries(allowed):
+                return None
+            outcome.uncertain = True
+            outcome.conditions.append(
+                "Packit's account is a member of any of the groups configured "
+                f"in `{allowed_option}`",
+            )
+        if ActionName.run_condition in (job.actions or {}):
+            outcome.conditions.append("the `run-condition` action succeeds")
+        return outcome
+
+    @staticmethod
+    def _join_conditions(outcomes: list[_JobOutcome]) -> str:
+        """Join the conditions of jobs, any of which can run a step."""
+        return " or ".join(
+            dict.fromkeys(" and ".join(outcome.conditions) for outcome in outcomes),
+        )
+
+    @classmethod
+    def _describe_automatic_step(
+        cls,
+        action: str,
+        outcomes: list[_JobOutcome],
+        depends_on_uncertain: bool = False,
+    ) -> str:
+        """
+        Describe one automatic step in the PR description.
+
+        Args:
+            action: What Packit does, e.g. "build the package in Koji".
+            outcomes: Outcomes of the jobs that can run the step.
+                The step runs if any of the jobs runs.
+            depends_on_uncertain: Whether the step depends on another step
+                that may not run (Bodhi update on the Koji build).
+
+        Returns:
+            Markdown list item.
+        """
+        if not outcomes:
+            return f"- Packit will **NOT** automatically {action}"
+        unconditional = any(not outcome.conditions for outcome in outcomes)
+        uncertain = depends_on_uncertain or (
+            not unconditional and any(outcome.uncertain for outcome in outcomes)
+        )
+        verb = "**may** automatically" if uncertain else "will **automatically**"
+        if unconditional:
+            return f"- Packit {verb} {action}"
+        return f"- Packit {verb} {action} if {cls._join_conditions(outcomes)}"
+
+    def _get_automatic_steps_info(self, target_branch: str) -> str:
+        """
+        Describe which steps Packit will run automatically after the PR is merged.
+
+        The checks mirror the ones done by packit-service. Groups (`@group`)
+        and aliases (`all_admins`, `all_committers`) in `allowed_pr_authors`
+        and `allowed_builders` are not expanded: if our account is not listed
+        explicitly but such entries are, the step is described as one that
+        may run.
+
+        Args:
+            target_branch: Dist-git branch the PR is created against.
+
+        Returns:
+            Markdown snippet for the PR description.
+        """
+        default_branch = self.dg.local_project.git_project.default_branch
+        changed_files = self._get_pr_changed_files()
+        # Koji builds are triggered only by commits changing the spec file,
+        # don't rule them out if the changes are unknown.
+        spec_changed = not changed_files or any(
+            path.endswith(".spec") for path in changed_files
+        )
+        koji_outcomes: list[_JobOutcome] = []
+        non_scratch_koji_outcomes: list[_JobOutcome] = []
+        bodhi_outcomes: list[_JobOutcome] = []
+
+        jobs = self._get_jobs_to_evaluate(target_branch, default_branch)
+        if jobs is None:
+            return SYNC_RELEASE_PR_UNKNOWN_STEPS_NOTE
+        for job in jobs:
+            if job.type not in (JobType.koji_build, JobType.bodhi_update):
+                continue
+            if job.manual_trigger:
+                continue
+            # The `koji_build` trigger is used for sidetags,
+            # only `commit` applies when the PR is merged.
+            if job.trigger != JobConfigTriggerType.commit:
+                continue
+
+            if job.type == JobType.koji_build:
+                if not spec_changed:
+                    continue
+                if target_branch not in get_branches(
+                    *job.dist_git_branches,
+                    default="main",
+                    with_aliases=True,
+                ):
+                    continue
+                outcome = self._get_job_outcome(
+                    job,
+                    job.allowed_pr_authors,
+                    "allowed_pr_authors",
+                    label_condition=self._get_koji_label_condition(job),
+                )
+                if outcome is None:
+                    continue
+                koji_outcomes.append(outcome)
+                if not job.scratch:
+                    non_scratch_koji_outcomes.append(outcome)
+            else:
+                # Bodhi jobs default to fedora-stable
+                # (Rawhide updates are created automatically by Fedora)
+                if target_branch not in get_branches(
+                    *(job.dist_git_branches or {"fedora-stable"}),
+                    default_dg_branch="rawhide",
+                ):
+                    continue
+                outcome = self._get_job_outcome(
+                    job,
+                    job.allowed_builders,
+                    "allowed_builders",
+                )
+                if outcome is not None:
+                    bodhi_outcomes.append(outcome)
+
+        koji_action = "build the package in Koji"
+        if koji_outcomes and not non_scratch_koji_outcomes:
+            koji_action += " (scratch build)"
+
+        # Bodhi update is created only from a non-scratch Koji build
+        bodhi_action = "create a Bodhi update"
+        bodhi_depends_on_uncertain = False
+        if not non_scratch_koji_outcomes:
+            bodhi_outcomes = []
+        elif all(outcome.conditions for outcome in non_scratch_koji_outcomes):
+            bodhi_depends_on_uncertain = any(
+                outcome.uncertain for outcome in non_scratch_koji_outcomes
+            )
+            if len(non_scratch_koji_outcomes) == len(koji_outcomes):
+                bodhi_action += " (after the Koji build)"
+            else:
+                # the Koji step may run only as a scratch build
+                bodhi_action += (
+                    " (after the non-scratch Koji build, which runs only if "
+                    f"{self._join_conditions(non_scratch_koji_outcomes)})"
+                )
+
+        koji_step = self._describe_automatic_step(koji_action, koji_outcomes)
+        bodhi_step = self._describe_automatic_step(
+            bodhi_action,
+            bodhi_outcomes,
+            depends_on_uncertain=bodhi_depends_on_uncertain,
+        )
+        # The config is read from the PR only if it targets the default branch
+        # (see `_get_post_merge_package_config()`).
+        config_changed_in_pr = target_branch == default_branch and bool(
+            changed_files and CONFIG_FILE_NAMES & changed_files,
+        )
+        config_note = (
+            SYNC_RELEASE_PR_CHANGED_CONFIG_NOTE
+            if config_changed_in_pr
+            else SYNC_RELEASE_PR_STALE_CONFIG_NOTE
+        )
+        return (
+            "\nWhen this PR is merged:\n"
+            f"{koji_step}\n"
+            f"{bodhi_step}\n"
+            f"{config_note}"
         )
 
     def get_pr_default_title_and_description(self):

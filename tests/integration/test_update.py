@@ -110,6 +110,51 @@ def test_fast_forward_merge_local_update(
     assert "0.1.0" in changelog
 
 
+def test_fast_forward_merge_pr_description_per_branch(
+    cwd_upstream,
+    api_instance,
+    mock_remote_functionality_upstream_fast_forward_merge_branches,
+):
+    """Each PR (including the fast-forward ones) describes the automatic
+    steps for its own target branch, not for the main one."""
+    _, d, api = api_instance
+    _, _ = mock_remote_functionality_upstream_fast_forward_merge_branches
+    mock_spec_download_remote_s(d)
+    flexmock(api).should_receive("init_kerberos_ticket").at_least().once()
+
+    flexmock(api).should_receive("_get_automatic_steps_info").replace_with(
+        lambda target_branch: f"AUTOMATIC-STEPS-FOR-{target_branch}",
+    )
+
+    descriptions = {}
+    original_create_or_update_pr = api.create_or_update_pr
+
+    def record_description(pr_title, pr_description, target_branch, repo):
+        descriptions[target_branch] = pr_description
+        return original_create_or_update_pr(
+            pr_title,
+            pr_description,
+            target_branch=target_branch,
+            repo=repo,
+        )
+
+    flexmock(api).should_receive("create_or_update_pr").replace_with(
+        record_description,
+    )
+
+    api.sync_release(
+        dist_git_branch="main",
+        versions=["0.1.0"],
+        fast_forward_merge_branches={"f30"},
+    )
+
+    assert set(descriptions) == {"main", "f30"}
+    assert "AUTOMATIC-STEPS-FOR-main" in descriptions["main"]
+    assert "AUTOMATIC-STEPS-FOR-f30" not in descriptions["main"]
+    assert "AUTOMATIC-STEPS-FOR-f30" in descriptions["f30"]
+    assert "AUTOMATIC-STEPS-FOR-main" not in descriptions["f30"]
+
+
 def test_basic_local_update_no_upload_to_lookaside(
     cwd_upstream,
     api_instance,
