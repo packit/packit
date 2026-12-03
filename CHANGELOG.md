@@ -1,3 +1,7 @@
+# 1.19.0
+
+- `packit build in-copr --additional-repos` now also configures those repositories as the Copr project’s runtime dependencies.
+
 # 1.18.0
 
 - Packit now accepts two new config options: `copr_dist_git` (default `fedora`) selects the dist-git instance for Copr jobs that use `use_copr_dist_git_build: true`, and `log_detective_enabled` (enabled by default) controls Log Detective analysis of Copr build logs. (#2786, #2788)
