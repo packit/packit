@@ -4,25 +4,42 @@
 import pathlib
 from contextlib import suppress as does_not_raise
 
+import git
 import pytest
 from bugzilla import Bugzilla
 from flexmock import flexmock
 from munch import Munch
+from ogr.exceptions import APIException
 from ogr.services.forgejo.project import ForgejoProject
 from ogr.services.gitlab.project import GitlabProject
 from ogr.services.pagure.project import PagureProject
 
 from packit import api
 from packit import api as packit_api
+from packit.actions import ActionName
 from packit.api import PackitAPI
 from packit.config import CommonPackageConfig, PackageConfig, RunCommandType
+from packit.config.common_package_config import Deployment
 from packit.config.config import Config
+from packit.config.job_config import (
+    JobConfig,
+    JobConfigTriggerType,
+    JobType,
+)
+from packit.config.requirements import LabelRequirementsConfig, RequirementsConfig
 from packit.constants import (
+    SYNC_RELEASE_PR_CHANGED_CONFIG_NOTE,
     SYNC_RELEASE_PR_FORCE_PUSH_WARNING,
+    SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
+    SYNC_RELEASE_PR_UNKNOWN_STEPS_NOTE,
 )
 from packit.copr_helper import CoprHelper
 from packit.distgit import DistGit
-from packit.exceptions import PackitException, ReleaseSkippedPackitException
+from packit.exceptions import (
+    PackitConfigException,
+    PackitException,
+    ReleaseSkippedPackitException,
+)
 from packit.local_project import LocalProjectBuilder
 from packit.patches import PatchGenerator
 from packit.sync import SyncFilesItem
@@ -319,7 +336,12 @@ def test_sync_release_sync_files_call(config_mock, upstream_mock, distgit_mock):
     [
         pytest.param(
             (
-                "Upstream tag: _\nUpstream commit: _\n\n---\n\n"
+                "Upstream tag: _\nUpstream commit: _\n"
+                "\nWhen this PR is merged:\n"
+                "- Packit will **NOT** automatically build the package in Koji\n"
+                "- Packit will **NOT** automatically create a Bodhi update\n"
+                f"{SYNC_RELEASE_PR_STALE_CONFIG_NOTE}"
+                "\n---\n\n"
                 "**Warning:** Packit uses force push when updating this pull request. "
                 "If a new upstream release is synced, any changes you push to this branch "
                 "will be overwritten.\n\n"
@@ -355,7 +377,12 @@ def test_sync_release_sync_files_call(config_mock, upstream_mock, distgit_mock):
         ),
         pytest.param(
             (
-                "Upstream tag: _\nUpstream commit: _\n\n---\n\n"
+                "Upstream tag: _\nUpstream commit: _\n"
+                "\nWhen this PR is merged:\n"
+                "- Packit will **NOT** automatically build the package in Koji\n"
+                "- Packit will **NOT** automatically create a Bodhi update\n"
+                f"{SYNC_RELEASE_PR_STALE_CONFIG_NOTE}"
+                "\n---\n\n"
                 "**Warning:** Packit uses force push when updating this pull request. "
                 "If a new upstream release is synced, any changes you push to this branch "
                 "will be overwritten.\n\n"
@@ -399,7 +426,12 @@ def test_sync_release_sync_files_call(config_mock, upstream_mock, distgit_mock):
         ),
         pytest.param(
             (
-                "Upstream tag: _\nUpstream commit: _\n\n---\n\n"
+                "Upstream tag: _\nUpstream commit: _\n"
+                "\nWhen this PR is merged:\n"
+                "- Packit will **NOT** automatically build the package in Koji\n"
+                "- Packit will **NOT** automatically create a Bodhi update\n"
+                f"{SYNC_RELEASE_PR_STALE_CONFIG_NOTE}"
+                "\n---\n\n"
                 "**Warning:** Packit uses force push when updating this pull request. "
                 "If a new upstream release is synced, any changes you push to this branch "
                 "will be overwritten.\n\n"
@@ -422,6 +454,7 @@ def test_sync_release_sync_files_call(config_mock, upstream_mock, distgit_mock):
 )
 def test_sync_release_check_pr_instructions(api_mock, pr_description, project):
     api_mock.dg.local_project.git_project = project
+    flexmock(project).should_receive("default_branch").and_return("rawhide")
 
     flexmock(PatchGenerator).should_receive("undo_identical")
     api_mock.up.should_receive("get_specfile_version").and_return("0")
@@ -507,35 +540,57 @@ def test_get_default_commit_description(api_mock, resolved_bugs, result):
             "",
             None,
             None,
-            "Upstream tag: 1.0.0\nUpstream commit: _\n",
+            "Upstream tag: 1.0.0\nUpstream commit: _\n"
+            "\nWhen this PR is merged:\n"
+            "- Packit will **NOT** automatically build the package in Koji\n"
+            "- Packit will **NOT** automatically create a Bodhi update\n"
+            + SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
         ),
         pytest.param(
             "tag-link",
             "",
             None,
             None,
-            "Upstream tag: [1.0.0](tag-link)\nUpstream commit: _\n",
+            "Upstream tag: [1.0.0](tag-link)\nUpstream commit: _\n"
+            "\nWhen this PR is merged:\n"
+            "- Packit will **NOT** automatically build the package in Koji\n"
+            "- Packit will **NOT** automatically create a Bodhi update\n"
+            + SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
         ),
         pytest.param(
             "tag-link",
             "commit-link",
             None,
             None,
-            "Upstream tag: [1.0.0](tag-link)\nUpstream commit: [_](commit-link)\n",
+            "Upstream tag: [1.0.0](tag-link)\nUpstream commit: [_](commit-link)\n"
+            "\nWhen this PR is merged:\n"
+            "- Packit will **NOT** automatically build the package in Koji\n"
+            "- Packit will **NOT** automatically create a Bodhi update\n"
+            + SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
         ),
         pytest.param(
             "tag-link",
             "",
             None,
             None,
-            "Upstream tag: [1.0.0](tag-link)\nUpstream commit: _\n",
+            "Upstream tag: [1.0.0](tag-link)\n"
+            "Upstream commit: _\n"
+            "\nWhen this PR is merged:\n"
+            "- Packit will **NOT** automatically build the package in Koji\n"
+            "- Packit will **NOT** automatically create a Bodhi update\n"
+            + SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
         ),
         pytest.param(
             "tag-link",
             "commit-link",
             None,
             None,
-            "Upstream tag: [1.0.0](tag-link)\nUpstream commit: [_](commit-link)\n",
+            "Upstream tag: [1.0.0](tag-link)\n"
+            "Upstream commit: [_](commit-link)\n"
+            "\nWhen this PR is merged:\n"
+            "- Packit will **NOT** automatically build the package in Koji\n"
+            "- Packit will **NOT** automatically create a Bodhi update\n"
+            + SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
         ),
         pytest.param(
             "tag-link",
@@ -544,7 +599,11 @@ def test_get_default_commit_description(api_mock, resolved_bugs, result):
             None,
             "Upstream tag: [1.0.0](tag-link)\n"
             "Upstream commit: [_](commit-link)\n"
-            "Release monitoring project: [12345](https://release-monitoring.org/project/12345)\n",
+            "Release monitoring project: [12345](https://release-monitoring.org/project/12345)\n"
+            "\nWhen this PR is merged:\n"
+            "- Packit will **NOT** automatically build the package in Koji\n"
+            "- Packit will **NOT** automatically create a Bodhi update\n"
+            + SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
         ),
         pytest.param(
             "tag-link",
@@ -554,7 +613,11 @@ def test_get_default_commit_description(api_mock, resolved_bugs, result):
             "Upstream tag: [1.0.0](tag-link)\n"
             "Upstream commit: [_](commit-link)\n"
             "Release monitoring project: [12345](https://release-monitoring.org/project/12345)\n"
-            "Resolves: [rhbz#1234](https://bugzilla.redhat.com/show_bug.cgi?id=1234)\n",
+            "Resolves: [rhbz#1234](https://bugzilla.redhat.com/show_bug.cgi?id=1234)\n"
+            "\nWhen this PR is merged:\n"
+            "- Packit will **NOT** automatically build the package in Koji\n"
+            "- Packit will **NOT** automatically create a Bodhi update\n"
+            + SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
         ),
         pytest.param(
             "tag-link",
@@ -564,7 +627,11 @@ def test_get_default_commit_description(api_mock, resolved_bugs, result):
             "Upstream tag: [1.0.0](tag-link)\n"
             "Upstream commit: [_](commit-link)\n"
             "Release monitoring project: [12345](https://release-monitoring.org/project/12345)\n"
-            "Resolves: rhbz#not-a-number\n",
+            "Resolves: rhbz#not-a-number\n"
+            "\nWhen this PR is merged:\n"
+            "- Packit will **NOT** automatically build the package in Koji\n"
+            "- Packit will **NOT** automatically create a Bodhi update\n"
+            + SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
         ),
     ],
 )
@@ -586,6 +653,1140 @@ def test_get_pr_description(
         )
         == result
     )
+
+
+def test_get_pr_description_with_jobs(config_mock, upstream_mock, distgit_mock):
+    """Test that automatic steps info reflects configured jobs correctly."""
+
+    def make_job(job_type):
+        return JobConfig(
+            type=job_type,
+            trigger=JobConfigTriggerType.commit,
+            packages={"pkg": CommonPackageConfig(dist_git_branches=["rawhide"])},
+        )
+
+    jobs = [
+        make_job(JobType.koji_build),
+        make_job(JobType.bodhi_update),
+    ]
+    api = PackitAPI(config=config_mock, package_config=flexmock(jobs=[]))
+    api._up = upstream_mock
+    api._dg = distgit_mock
+    _mock_post_merge_jobs(api, jobs)
+
+    flexmock(packit_api).should_receive("get_tag_link").and_return("tag-link")
+    flexmock(packit_api).should_receive("get_commit_link").and_return("commit-link")
+
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert "When this PR is merged:" in result
+    assert "- Packit will **automatically** build the package in Koji" in result
+    assert "- Packit will **automatically** create a Bodhi update" in result
+    assert "**NOT** automatically" not in result
+
+
+def test_get_job_views_with_job_config(config_mock):
+    """A bare JobConfig passed as package_config is evaluated as a single job."""
+    job = JobConfig(
+        type=JobType.koji_build,
+        trigger=JobConfigTriggerType.commit,
+        packages={"pkg": CommonPackageConfig(dist_git_branches=["rawhide"])},
+    )
+    api = PackitAPI(config=config_mock, package_config=job)
+
+    assert api._get_job_views(job) == [job]
+
+
+def _make_filter_job(
+    job_type,
+    trigger=JobConfigTriggerType.commit,
+    dist_git_branches=None,
+    manual_trigger=False,
+    labels=None,
+    allowed_pr_authors=None,
+    allowed_builders=None,
+    label_present=None,
+    label_absent=None,
+    scratch=None,
+    actions=None,
+):
+    pkg_kwargs = {}
+    if scratch is not None:
+        pkg_kwargs["scratch"] = scratch
+    if actions is not None:
+        pkg_kwargs["actions"] = actions
+    if label_present or label_absent:
+        pkg_kwargs["require"] = RequirementsConfig(
+            label=LabelRequirementsConfig(present=label_present, absent=label_absent),
+        )
+    if allowed_builders is not None:
+        pkg_kwargs["allowed_builders"] = allowed_builders
+    if dist_git_branches is not None:
+        pkg_kwargs["dist_git_branches"] = dist_git_branches
+    if allowed_pr_authors is not None:
+        pkg_kwargs["allowed_pr_authors"] = allowed_pr_authors
+
+    return JobConfig(
+        type=job_type,
+        trigger=trigger,
+        packages={"pkg": CommonPackageConfig(**pkg_kwargs)},
+        manual_trigger=manual_trigger,
+        labels=labels,
+    )
+
+
+@pytest.mark.parametrize(
+    "jobs, target_branch, fas_user, expected_koji, expected_bodhi",
+    (
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"]),
+                _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+            ],
+            "rawhide",
+            "packit",
+            True,
+            True,
+            id="standard rawhide match - both run",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["rawhide"],
+                    manual_trigger=True,
+                ),
+                _make_filter_job(
+                    JobType.bodhi_update,
+                    dist_git_branches=["rawhide"],
+                    manual_trigger=True,
+                ),
+            ],
+            "rawhide",
+            "packit",
+            False,
+            False,
+            id="manual_trigger - neither runs",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"]),
+                _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+            ],
+            "f43",
+            "packit",
+            False,
+            False,
+            id="branch mismatch - neither runs",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build, dist_git_branches=["fedora-all"]),
+                _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+            ],
+            "f43",
+            "packit",
+            True,
+            False,
+            id="dist-git alias match - koji runs",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["rawhide"],
+                    allowed_pr_authors=["other-user"],
+                ),
+                _make_filter_job(
+                    JobType.bodhi_update,
+                    dist_git_branches=["rawhide"],
+                    allowed_pr_authors=["other-user"],
+                ),
+            ],
+            "rawhide",
+            "packit",
+            False,
+            False,
+            id="author restriction - neither runs",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["f43"],
+                    label_present=["needs-ci"],
+                ),
+                _make_filter_job(
+                    JobType.bodhi_update,
+                    dist_git_branches=["f43"],
+                    label_present=["needs-ci"],
+                ),
+            ],
+            "f43",
+            "packit",
+            True,
+            True,
+            id="required labels - both run (Koji only if labels are present)",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+            ],
+            "rawhide",
+            "packit",
+            False,
+            False,
+            id="bodhi without koji - neither runs",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build, dist_git_branches=["fedora-all"]),
+                _make_filter_job(JobType.bodhi_update),
+            ],
+            "f43",
+            "packit",
+            True,
+            True,
+            id="bodhi defaults to fedora-stable branches",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"]),
+                _make_filter_job(
+                    JobType.bodhi_update,
+                    dist_git_branches=["rawhide"],
+                    allowed_builders=["other-user"],
+                ),
+            ],
+            "rawhide",
+            "packit",
+            True,
+            False,
+            id="bodhi allowed_builders without our user - bodhi does not run",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["rawhide"],
+                    allowed_pr_authors=["other-user"],
+                ),
+                _make_filter_job(
+                    JobType.bodhi_update,
+                    dist_git_branches=["rawhide"],
+                    allowed_builders=["packit"],
+                ),
+            ],
+            "rawhide",
+            "packit",
+            False,
+            False,
+            id="allowed_pr_authors blocks Koji, so Bodhi does not run either",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"]),
+                _make_filter_job(
+                    JobType.bodhi_update,
+                    trigger=JobConfigTriggerType.release,
+                    dist_git_branches=["rawhide"],
+                ),
+            ],
+            "rawhide",
+            "packit",
+            True,
+            False,
+            id="bodhi with release trigger - bodhi does not run",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"]),
+                _make_filter_job(
+                    JobType.bodhi_update,
+                    trigger=JobConfigTriggerType.koji_build,
+                    dist_git_branches=["rawhide"],
+                ),
+            ],
+            "rawhide",
+            "packit",
+            True,
+            False,
+            id="bodhi with koji_build (sidetag) trigger - bodhi does not run",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["rawhide"],
+                    scratch=True,
+                ),
+                _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+            ],
+            "rawhide",
+            "packit",
+            True,
+            False,
+            id="only scratch koji builds - bodhi does not run",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["rawhide"],
+                    scratch=True,
+                ),
+                _make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"]),
+                _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+            ],
+            "rawhide",
+            "packit",
+            True,
+            True,
+            id="scratch and non-scratch koji builds - both run",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["rawhide"],
+                    allowed_pr_authors=["packit"],
+                ),
+            ],
+            None,
+            None,
+            False,
+            False,
+            id="no FAS user - restricted Koji job does not run",
+        ),
+        # No dist_git_branches: Koji defaults to rawhide, Bodhi to fedora-stable
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build),
+                _make_filter_job(JobType.bodhi_update),
+            ],
+            "rawhide",
+            "packit",
+            True,
+            False,
+            id="unspecified branches on rawhide - only koji runs",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build),
+                _make_filter_job(JobType.bodhi_update),
+            ],
+            "f43",
+            "packit",
+            False,
+            False,
+            id="unspecified branches on f43 - koji does not run",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(JobType.koji_build, dist_git_branches=["f43"]),
+                _make_filter_job(JobType.bodhi_update),
+            ],
+            "f43",
+            "packit",
+            True,
+            True,
+            id="bodhi without branches runs on stable branch",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["rawhide"],
+                    allowed_pr_authors=[],
+                ),
+            ],
+            "rawhide",
+            "packit",
+            False,
+            False,
+            id="empty allowed_pr_authors - koji does not run",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    dist_git_branches=["rawhide"],
+                    labels=["not-a-requirement"],
+                ),
+            ],
+            "rawhide",
+            "packit",
+            True,
+            False,
+            id="job labels (not require.label) do not gate koji",
+        ),
+        pytest.param(
+            [
+                _make_filter_job(
+                    JobType.koji_build,
+                    trigger=JobConfigTriggerType.pull_request,
+                    dist_git_branches=["rawhide"],
+                ),
+            ],
+            "rawhide",
+            "packit",
+            False,
+            False,
+            id="koji with PR trigger - does not run on merge",
+        ),
+    ),
+)
+def test_get_pr_description_job_filters(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+    jobs,
+    target_branch,
+    fas_user,
+    expected_koji,
+    expected_bodhi,
+):
+    config_mock.fas_user = fas_user
+    api = PackitAPI(config=config_mock, package_config=flexmock(jobs=[]))
+    api._up = upstream_mock
+    api._dg = distgit_mock
+    _mock_post_merge_jobs(api, jobs)
+
+    flexmock(packit_api).should_receive("get_tag_link").and_return("tag-link")
+    flexmock(packit_api).should_receive("get_commit_link").and_return("commit-link")
+
+    def fake_get_branches(
+        *branches,
+        default="fedora-rawhide",
+        default_dg_branch="main",
+        with_aliases=False,
+    ):
+        result = set()
+        for branch in branches or (default,):
+            if branch == "fedora-all":
+                result |= {target_branch, default_dg_branch}
+            elif branch == "fedora-stable":
+                # stable releases only, never rawhide
+                if target_branch != "rawhide":
+                    result.add(target_branch)
+            elif branch in ("rawhide", "fedora-rawhide"):
+                result.add(default_dg_branch)
+            else:
+                result.add(branch)
+        if with_aliases and default_dg_branch in result:
+            result.add("rawhide")
+        return result
+
+    flexmock(packit_api).should_receive("get_branches").replace_with(fake_get_branches)
+
+    result = api.get_pr_description("1.0.0", dist_git_branch=target_branch)
+
+    koji_msg = (
+        "- Packit will **automatically** build the package in Koji"
+        if expected_koji
+        else "- Packit will **NOT** automatically build the package in Koji"
+    )
+    bodhi_msg = (
+        "- Packit will **automatically** create a Bodhi update"
+        if expected_bodhi
+        else "- Packit will **NOT** automatically create a Bodhi update"
+    )
+    assert koji_msg in result
+    assert bodhi_msg in result
+    assert SYNC_RELEASE_PR_STALE_CONFIG_NOTE in result
+
+
+def _mock_post_merge_jobs(api, jobs):
+    """Mock the jobs in the config of the default dist-git branch."""
+    flexmock(api).should_receive("_get_post_merge_package_config").and_return(
+        flexmock(jobs=jobs),
+    )
+
+
+def _description_with_jobs(config_mock, upstream_mock, distgit_mock, jobs):
+    api = PackitAPI(config=config_mock, package_config=flexmock(jobs=[]))
+    api._up = upstream_mock
+    api._dg = distgit_mock
+    _mock_post_merge_jobs(api, jobs)
+    flexmock(packit_api).should_receive("get_tag_link").and_return("tag-link")
+    flexmock(packit_api).should_receive("get_commit_link").and_return("commit-link")
+    return api
+
+
+def test_get_pr_description_koji_labels(config_mock, upstream_mock, distgit_mock):
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            label_present=["label1", "label2"],
+        ),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert (
+        "- Packit will **automatically** build the package in Koji "
+        "if any of the labels `label1`, `label2` is present on this PR"
+    ) in result
+
+
+def test_get_pr_description_koji_labels_and_unlabeled(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            label_present=["label1"],
+        ),
+        _make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"]),
+        _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert "- Packit will **automatically** build the package in Koji\n" in result
+    assert "- Packit will **automatically** create a Bodhi update\n" in result
+    assert "labels" not in result
+
+
+def test_get_pr_description_bodhi_after_labeled_koji(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            label_present=["a"],
+        ),
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            label_present=["b"],
+            label_absent=["c", "d"],
+        ),
+        _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert (
+        "if any of the labels `a` is present on this PR or any of the labels `b` "
+        "is present and none of the labels `c`, `d` is present on this PR"
+    ) in result
+    assert (
+        "- Packit will **automatically** create a Bodhi update (after the Koji build)"
+        in result
+    )
+
+
+def test_get_pr_description_koji_labels_absent(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            label_absent=["skip-build"],
+        ),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert (
+        "- Packit will **automatically** build the package in Koji "
+        "if none of the labels `skip-build` is present on this PR"
+    ) in result
+
+
+def test_get_pr_description_koji_scratch_only(config_mock, upstream_mock, distgit_mock):
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            scratch=True,
+        ),
+        _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert (
+        "- Packit will **automatically** build the package in Koji (scratch build)\n"
+        in result
+    )
+    assert "- Packit will **NOT** automatically create a Bodhi update" in result
+
+
+@pytest.mark.parametrize(
+    "changed_files, expected_will_run",
+    (
+        pytest.param(["sources"], False, id="spec file not changed"),
+        pytest.param(["foo.spec", "sources"], True, id="spec file changed"),
+        pytest.param([], True, id="changes unknown"),
+    ),
+)
+def test_get_pr_description_spec_file_change(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+    changed_files,
+    expected_will_run,
+):
+    jobs = [
+        _make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"]),
+        _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    flexmock(packit_api).should_receive("get_commit_diff").and_return(
+        [flexmock(a_path=path, b_path=path) for path in changed_files],
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    verb = (
+        "will **automatically**" if expected_will_run else "will **NOT** automatically"
+    )
+    assert f"- Packit {verb} build the package in Koji\n" in result
+    assert f"- Packit {verb} create a Bodhi update\n" in result
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    (
+        pytest.param(["@my-sig"], id="group"),
+        pytest.param(["all_committers"], id="all_committers alias"),
+        pytest.param(["all_admins"], id="all_admins alias"),
+    ),
+)
+def test_get_pr_description_unexpanded_groups(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+    allowed,
+):
+    config_mock.fas_user = "packit"
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            allowed_pr_authors=allowed,
+        ),
+        _make_filter_job(
+            JobType.bodhi_update,
+            dist_git_branches=["rawhide"],
+            allowed_builders=allowed,
+        ),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert (
+        "- Packit **may** automatically build the package in Koji if Packit's "
+        "account is a member of any of the groups configured in "
+        "`allowed_pr_authors`\n"
+    ) in result
+    assert (
+        "- Packit **may** automatically create a Bodhi update (after the Koji build) "
+        "if Packit's account is a member of any of the groups configured in "
+        "`allowed_builders`\n"
+    ) in result
+
+
+def test_get_pr_description_explicit_user_and_group(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    """Our account listed explicitly next to a group: the steps will run."""
+    config_mock.fas_user = "packit"
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            allowed_pr_authors=["packit", "@my-sig"],
+        ),
+        _make_filter_job(
+            JobType.bodhi_update,
+            dist_git_branches=["rawhide"],
+            allowed_builders=["packit", "@my-sig"],
+        ),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert "- Packit will **automatically** build the package in Koji\n" in result
+    assert "- Packit will **automatically** create a Bodhi update\n" in result
+
+
+def test_get_pr_description_bodhi_after_uncertain_koji(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    """Bodhi update depends on a Koji build that may not run."""
+    config_mock.fas_user = "packit"
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            allowed_pr_authors=["@my-sig"],
+        ),
+        _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert (
+        "- Packit **may** automatically create a Bodhi update (after the Koji build)\n"
+    ) in result
+
+
+def test_get_pr_description_bodhi_after_conditional_non_scratch_koji(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    """An unconditional scratch build must not hide the non-scratch condition."""
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            scratch=True,
+        ),
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            label_present=["ready"],
+        ),
+        _make_filter_job(JobType.bodhi_update, dist_git_branches=["rawhide"]),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert "- Packit will **automatically** build the package in Koji\n" in result
+    assert (
+        "- Packit will **automatically** create a Bodhi update (after the "
+        "non-scratch Koji build, which runs only if any of the labels `ready` "
+        "is present on this PR)\n"
+    ) in result
+
+
+@pytest.mark.parametrize(
+    "target_branch, changed_files, expected_note",
+    (
+        pytest.param(
+            "rawhide",
+            {".packit.yaml", "pkg.spec"},
+            SYNC_RELEASE_PR_CHANGED_CONFIG_NOTE,
+            id="default branch, config changed",
+        ),
+        pytest.param(
+            "rawhide",
+            {"pkg.spec"},
+            SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
+            id="default branch, config not changed",
+        ),
+        pytest.param(
+            "f42",
+            {"packit.yaml", "pkg.spec"},
+            SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
+            id="other branch, config changed",
+        ),
+        pytest.param(
+            "rawhide",
+            None,
+            SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
+            id="changes unknown",
+        ),
+        pytest.param(
+            "rawhide",
+            set(),
+            SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
+            id="no changes (merge commit)",
+        ),
+        pytest.param(
+            "rawhide",
+            {"sub/.packit.yaml", "pkg.spec"},
+            SYNC_RELEASE_PR_STALE_CONFIG_NOTE,
+            id="config in subdirectory is not loaded",
+        ),
+        pytest.param(
+            "rawhide",
+            {".packit.yaml", "packit.yaml"},
+            SYNC_RELEASE_PR_CHANGED_CONFIG_NOTE,
+            id="config renamed",
+        ),
+    ),
+)
+def test_get_pr_description_config_note(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+    target_branch,
+    changed_files,
+    expected_note,
+):
+    jobs = [_make_filter_job(JobType.koji_build, dist_git_branches=["fedora-all"])]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    flexmock(api).should_receive("_get_pr_changed_files").and_return(changed_files)
+    result = api.get_pr_description("1.0.0", dist_git_branch=target_branch)
+    other_note = (
+        SYNC_RELEASE_PR_STALE_CONFIG_NOTE
+        if expected_note == SYNC_RELEASE_PR_CHANGED_CONFIG_NOTE
+        else SYNC_RELEASE_PR_CHANGED_CONFIG_NOTE
+    )
+    assert result.endswith(expected_note)
+    assert other_note not in result
+
+
+def test_get_pr_description_staging_only_job(config_mock, upstream_mock, distgit_mock):
+    """Jobs run only by the staging instance are still reported."""
+    job = JobConfig(
+        type=JobType.koji_build,
+        trigger=JobConfigTriggerType.commit,
+        packages={
+            "pkg": CommonPackageConfig(
+                dist_git_branches=["rawhide"],
+                packit_instances=[Deployment.stg],
+            ),
+        },
+    )
+    api = _description_with_jobs(config_mock, upstream_mock, distgit_mock, [job])
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert "- Packit will **automatically** build the package in Koji\n" in result
+
+
+def test_get_pr_description_changes_unreadable(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    """If the PR changes can't be read, Koji build is not ruled out."""
+    jobs = [_make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"])]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    flexmock(packit_api).should_receive("get_commit_diff").and_raise(
+        git.GitError("broken"),
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert "- Packit will **automatically** build the package in Koji\n" in result
+
+
+def test_get_pr_description_not_in_allowed_users(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    config_mock.fas_user = "packit"
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            allowed_pr_authors=["someone"],
+        ),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert "- Packit will **NOT** automatically build the package in Koji" in result
+
+
+def test_get_pr_description_run_condition(config_mock, upstream_mock, distgit_mock):
+    config_mock.fas_user = "packit"
+    run_condition = {ActionName.run_condition: ["true"]}
+    jobs = [
+        _make_filter_job(
+            JobType.koji_build,
+            dist_git_branches=["rawhide"],
+            label_present=["ready"],
+            actions=run_condition,
+        ),
+        _make_filter_job(
+            JobType.bodhi_update,
+            dist_git_branches=["rawhide"],
+            actions=run_condition,
+        ),
+    ]
+    api = _description_with_jobs(
+        config_mock,
+        upstream_mock,
+        distgit_mock,
+        jobs,
+    )
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert (
+        "- Packit will **automatically** build the package in Koji if any of "
+        "the labels `ready` is present on this PR and the `run-condition` "
+        "action succeeds\n"
+    ) in result
+    assert (
+        "- Packit will **automatically** create a Bodhi update (after the Koji build) "
+        "if the `run-condition` action succeeds\n"
+    ) in result
+
+
+@pytest.fixture
+def api_with_real_dist_git(tmp_path, config_mock):
+    """PackitAPI with a real dist-git repository (`get_commit_diff` not mocked)."""
+    repo = git.Repo.init(tmp_path)
+    with repo.config_writer() as writer:
+        writer.set_value("user", "name", "Packit")
+        writer.set_value("user", "email", "packit@example.com")
+    (tmp_path / "pkg.spec").write_text("Version: 1.0\n")
+    (tmp_path / "old-file").write_text("old\n")
+    repo.index.add(["pkg.spec", "old-file"])
+    repo.index.commit("Initial commit")
+
+    api = PackitAPI(config=config_mock, package_config=flexmock(jobs=[]))
+    api._dg = flexmock(local_project=flexmock(git_repo=repo))
+    return api, repo, tmp_path
+
+
+def test_get_pr_changed_files_real_commit(api_with_real_dist_git):
+    """Modified, added and deleted files are all reported, without None."""
+    api, repo, path = api_with_real_dist_git
+    (path / "pkg.spec").write_text("Version: 1.1\n")
+    (path / "new-file").write_text("new\n")
+    repo.index.add(["pkg.spec", "new-file"])
+    repo.index.remove(["old-file"], working_tree=True)
+    repo.index.commit("Update to 1.1")
+
+    assert api._get_pr_changed_files() == {"pkg.spec", "new-file", "old-file"}
+
+
+def test_get_pr_changed_files_merge_commit(api_with_real_dist_git):
+    """A merge commit gives no changes, which is treated as unknown."""
+    api, repo, path = api_with_real_dist_git
+    main = repo.active_branch
+    feature = repo.create_head("feature")
+    feature.checkout()
+    (path / "pkg.spec").write_text("Version: 1.1\n")
+    repo.index.add(["pkg.spec"])
+    feature_commit = repo.index.commit("Update to 1.1")
+    main.checkout()
+    (path / "sources").write_text("sources\n")
+    repo.index.add(["sources"])
+    main_commit = repo.index.commit("Add sources")
+    repo.index.merge_tree(
+        feature_commit,
+        base=repo.merge_base(main_commit, feature_commit)[0],
+    )
+    repo.index.commit(
+        "Merge feature",
+        parent_commits=(main_commit, feature_commit),
+    )
+
+    assert api._get_pr_changed_files() == set()
+
+
+@pytest.mark.parametrize(
+    "current_package, expected",
+    (
+        pytest.param(
+            "pkg1",
+            "- Packit will **NOT** automatically build the package in Koji",
+            id="only another package's job matches the branch",
+        ),
+        pytest.param(
+            "pkg2",
+            "- Packit will **automatically** build the package in Koji",
+            id="current package's job matches the branch",
+        ),
+    ),
+)
+def test_get_pr_description_multiple_packages_job(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+    current_package,
+    expected,
+):
+    """Only the current package's view of a multi-package job is evaluated."""
+    job = JobConfig(
+        type=JobType.koji_build,
+        trigger=JobConfigTriggerType.commit,
+        packages={
+            "pkg1": CommonPackageConfig(
+                downstream_package_name="pkg1",
+                dist_git_branches=["f40"],
+            ),
+            "pkg2": CommonPackageConfig(
+                downstream_package_name="pkg2",
+                dist_git_branches=["rawhide"],
+            ),
+        },
+    )
+    package_config = PackageConfig(
+        packages={
+            "pkg1": CommonPackageConfig(downstream_package_name="pkg1"),
+            "pkg2": CommonPackageConfig(downstream_package_name="pkg2"),
+        },
+        jobs=[job],
+    )
+    api = PackitAPI(
+        config=config_mock,
+        package_config=flexmock(downstream_package_name=current_package),
+    )
+    api._up = upstream_mock
+    api._dg = distgit_mock
+    flexmock(api).should_receive("_get_post_merge_package_config").and_return(
+        package_config,
+    )
+    flexmock(packit_api).should_receive("get_tag_link").and_return("tag-link")
+    flexmock(packit_api).should_receive("get_commit_link").and_return("commit-link")
+
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert expected in result
+
+
+def test_post_merge_config_default_branch_read_from_working_dir(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    """PR into the default branch: the config (with the PR's changes) is read
+    from the dist-git working directory, not from upstream."""
+    api = PackitAPI(config=config_mock, package_config=flexmock(jobs=[]))
+    api._up = upstream_mock
+    api._dg = distgit_mock
+    distgit_mock.local_project.repo_name = "pkg"
+    jobs = [_make_filter_job(JobType.koji_build, dist_git_branches=["rawhide"])]
+    flexmock(packit_api).should_receive("get_local_package_config").with_args(
+        distgit_mock.local_project.working_dir,
+        repo_name="pkg",
+    ).once().and_return(flexmock(jobs=jobs))
+    flexmock(packit_api).should_receive("get_package_config_from_repo").never()
+    flexmock(packit_api).should_receive("get_tag_link").and_return("tag-link")
+    flexmock(packit_api).should_receive("get_commit_link").and_return("commit-link")
+
+    result = api.get_pr_description("1.0.0", dist_git_branch="rawhide")
+    assert "- Packit will **automatically** build the package in Koji" in result
+
+
+def test_post_merge_config_other_branch_read_from_default_branch(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+):
+    """PR into another branch: the config is read from the default branch
+    of the dist-git repo, configs in other branches are ignored."""
+    api = PackitAPI(config=config_mock, package_config=flexmock(jobs=[]))
+    api._up = upstream_mock
+    api._dg = distgit_mock
+    jobs = [_make_filter_job(JobType.koji_build, dist_git_branches=["f43"])]
+    flexmock(packit_api).should_receive("get_package_config_from_repo").with_args(
+        distgit_mock.local_project.git_project,
+        ref="rawhide",
+    ).once().and_return(flexmock(jobs=jobs))
+    flexmock(packit_api).should_receive("get_local_package_config").never()
+    flexmock(packit_api).should_receive("get_tag_link").and_return("tag-link")
+    flexmock(packit_api).should_receive("get_commit_link").and_return("commit-link")
+
+    result = api.get_pr_description("1.0.0", dist_git_branch="f43")
+    assert "- Packit will **automatically** build the package in Koji" in result
+
+
+@pytest.mark.parametrize(
+    "target_branch, loader",
+    (
+        pytest.param("rawhide", "get_local_package_config", id="default branch"),
+        pytest.param("f43", "get_package_config_from_repo", id="other branch"),
+    ),
+)
+def test_post_merge_config_invalid_or_missing(
+    config_mock,
+    upstream_mock,
+    distgit_mock,
+    target_branch,
+    loader,
+):
+    """No valid config in the default branch: Packit won't run any jobs."""
+    api = PackitAPI(config=config_mock, package_config=flexmock(jobs=[]))
+    api._up = upstream_mock
+    api._dg = distgit_mock
+    flexmock(packit_api).should_receive(loader).and_raise(
+        PackitConfigException("broken"),
+    )
+    flexmock(packit_api).should_receive("get_tag_link").and_return("tag-link")
+    flexmock(packit_api).should_receive("get_commit_link").and_return("commit-link")
+
+    result = api.get_pr_description("1.0.0", dist_git_branch=target_branch)
+    assert "- Packit will **NOT** automatically build the package in Koji" in result
+    assert "- Packit will **NOT** automatically create a Bodhi update" in result
+
+
+def test_post_merge_config_fetch_fails(config_mock, upstream_mock, distgit_mock):
+    """Config could not be retrieved: don't claim anything about the steps."""
+    api = PackitAPI(config=config_mock, package_config=flexmock(jobs=[]))
+    api._up = upstream_mock
+    api._dg = distgit_mock
+    flexmock(packit_api).should_receive("get_package_config_from_repo").and_raise(
+        APIException("API is down"),
+    )
+    flexmock(packit_api).should_receive("get_tag_link").and_return("tag-link")
+    flexmock(packit_api).should_receive("get_commit_link").and_return("commit-link")
+
+    result = api.get_pr_description("1.0.0", dist_git_branch="f43")
+    assert SYNC_RELEASE_PR_UNKNOWN_STEPS_NOTE in result
+    assert "When this PR is merged:" not in result
 
 
 @pytest.mark.parametrize(
