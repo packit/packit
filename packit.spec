@@ -52,6 +52,10 @@ check out packit package for the executable.
 
 
 %build
+%if 0%{?fedora} || 0%{?rhel} >= 11
+%pyproject_verify_license
+%endif
+
 %pyproject_wheel
 
 
