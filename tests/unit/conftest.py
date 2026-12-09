@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from flexmock import flexmock
 
+from packit import api as packit_api
 from packit.config import Config
 from packit.distgit import DistGit
 from packit.local_project import LocalProjectBuilder
@@ -65,7 +66,7 @@ def config_mock():
 @pytest.fixture
 def git_project_mock():
     return (
-        flexmock(upstream_project_url="dummy_url")
+        flexmock(upstream_project_url="dummy_url", default_branch="rawhide")
         .should_receive("get_release")
         .and_return(flexmock(url="url"))
         .mock()
@@ -130,7 +131,12 @@ def upstream_mock(local_project_mock, package_config_mock):
 
 
 @pytest.fixture
-def distgit_mock(local_project_mock, config_mock, package_config_mock):
+def distgit_mock(
+    local_project_mock,
+    config_mock,
+    package_config_mock,
+    mock_get_aliases,
+):
     local_project = copy.copy(local_project_mock)
     local_project.working_dir = Path("/mock_dir/sandcastle/dist-git")
     distgit = DistGit(
@@ -148,6 +154,15 @@ def distgit_mock(local_project_mock, config_mock, package_config_mock):
     distgit.should_receive("push")
     distgit.should_receive("absolute_specfile_dir").and_return(Path("/mock_path"))
     distgit.should_receive("existing_pr").and_return(None)
+    # the mocked git repo has no real commits to diff
+    flexmock(packit_api).should_receive("get_commit_diff").and_return(
+        [flexmock(a_path="pkg.spec", b_path="pkg.spec")],
+    )
+    # no Packit config in the default dist-git branch unless a test says otherwise
+    flexmock(packit_api).should_receive("get_local_package_config").and_return(None)
+    flexmock(packit_api).should_receive("get_package_config_from_repo").and_return(
+        None,
+    )
     return distgit
 
 
