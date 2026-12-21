@@ -104,7 +104,7 @@ from packit.utils.repo import (
     is_the_repo_pristine,
     shorten_commit_hash,
 )
-from packit.utils.versions import compare_versions
+from packit.utils.versions import compare_versions, validate_version
 from packit.vm_image_build import ImageBuilder
 
 logger = logging.getLogger(__name__)
@@ -1088,6 +1088,11 @@ The first dist-git commit to be synced is '{short_hash}'.
         else:
             upstream_tag = tag
             version = self.up.get_version_from_tag(tag)
+
+        try:
+            validate_version(version)
+        except ValueError as ex:
+            raise PackitException(str(ex)) from ex
 
         if isinstance(self.up, GitUpstream):
             assert_existence(self.up.local_project, "Upstream local project")
