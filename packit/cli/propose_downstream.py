@@ -20,6 +20,7 @@ from packit.constants import (
     PACKAGE_OPTION_HELP,
     PACKAGE_SHORT_OPTION,
 )
+from packit.exceptions import PackitConfigException
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,15 @@ def sync_release(
     )
     if pr is None:
         pr = api.package_config.create_pr
+
+    if pr:
+        hostname = api.package_config.dist_git_instance.hostname
+        if not any(service.hostname == hostname for service in config.services):
+            raise PackitConfigException(
+                f"To open a pull request, configure authentication for {hostname} "
+                "in your Packit user configuration. "
+                "See https://packit.dev/docs/configuration/#user-configuration-file",
+            )
 
     branches_to_update = get_dg_branches(
         api,
