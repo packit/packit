@@ -12,7 +12,7 @@ from packit.cli.build import build
 from packit.cli.create_update import create_update
 from packit.cli.packit_base import packit_base
 from packit.cli.propose_downstream import propose_downstream
-from packit.config import Config, PackageConfig
+from packit.config import CommonPackageConfig, Config, PackageConfig
 from packit.local_project import LocalProject
 from tests.spellbook import call_packit
 
@@ -89,3 +89,51 @@ def test_pull_from_upstream_command():
     ).and_return()
     result = call_packit(packit_base, parameters=["pull-from-upstream", "."])
     assert result.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    "options, forge, configured_host, expected_exit",
+    [
+        ([], None, None, 2),
+        (["--pr"], "pagure", "other.example.org", 2),
+        (["--pr"], "pagure", "dist.example.org", 0),
+        ([], "forgejo", "dist.example.org", 0),
+        (["--no-pr"], None, None, 0),
+    ],
+)
+@pytest.mark.usefixtures("mock_get_aliases")
+def test_dist_git_authentication(
+    options,
+    forge,
+    configured_host,
+    expected_exit,
+    caplog,
+):
+    auth = (
+        {forge: {"instance_url": f"https://{configured_host}", "token": "test"}}
+        if configured_host
+        else {}
+    )
+    config = Config(authentication=auth)
+    flexmock(Config).should_receive("get_user_config").and_return(config)
+    package = CommonPackageConfig(
+        specfile_path="example.spec",
+        dist_git_base_url="https://dist.example.org",
+    )
+    flexmock(utils).should_receive("get_local_package_config").and_return(
+        PackageConfig.post_load(PackageConfig(packages={"example": package}, jobs=[])),
+    )
+    project = flexmock(default_branch="main")
+    api = flexmock(
+        package_config=package,
+        dg=flexmock(local_project=flexmock(git_project=project)),
+    )
+    flexmock(propose_downstream_module).should_receive("get_packit_api").and_return(api)
+    api.should_receive("sync_release").times(0 if expected_exit else 1)
+
+    result = call_packit(parameters=["pull-from-upstream", *options, "."])
+
+    assert result.exit_code == expected_exit
+    if expected_exit:
+        assert "dist.example.org" in caplog.text
+        assert "authentication" in caplog.text
