@@ -29,6 +29,7 @@ def test_compare_versions(a, b, result):
     "version",
     [
         "1.2.3",
+        "2.14.0-beta3",
         "2026.11.27+git1~rc2",
         "v1.0",
     ],
@@ -46,7 +47,6 @@ def test_validate_version_accepts_safe_versions(version):
         "1;id",
         "1\n2",
         "1$(id)",
-        "1.2-rc1",
         "1!2.0",
     ],
 )
