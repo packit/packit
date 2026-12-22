@@ -241,6 +241,37 @@ SYNC_RELEASE_PR_DESCRIPTION = (
     "{upstream_commit_info}\n"
     "{release_monitoring_info}"
     "{resolved_bugzillas_info}"
+    "{automatic_steps_info}"
+)
+
+SYNC_RELEASE_PR_STALE_CONFIG_NOTE = (
+    "\n_This reflects the Packit configuration from the default dist-git branch "
+    "at the time this PR was opened. If that configuration changes before "
+    "this PR is merged, the automatic steps may differ._\n"
+)
+
+SYNC_RELEASE_PR_CHANGED_CONFIG_NOTE = (
+    "\n_This reflects the Packit configuration as changed by this PR. If the "
+    "configuration in the default dist-git branch changes before this PR is "
+    "merged, the automatic steps may differ._\n"
+)
+
+SYNC_RELEASE_PR_UNKNOWN_CONFIG_CHANGE_NOTE = (
+    "\n_This reflects the Packit configuration at the time this PR was opened. "
+    "Packit could not check which files this PR changes, so it is assumed "
+    "that the spec file changes and the configuration does not. If the "
+    "configuration in the default dist-git branch changes before this PR is "
+    "merged, the automatic steps may differ._\n"
+)
+
+SYNC_RELEASE_PR_RAWHIDE_BODHI_STEP = (
+    "- Packit will **NOT** automatically create a Bodhi update, Fedora creates Rawhide "
+    "updates automatically from non-scratch Koji builds"
+)
+
+SYNC_RELEASE_PR_UNKNOWN_STEPS_NOTE = (
+    "\n_Packit could not determine which steps will run automatically "
+    "when this PR is merged._\n"
 )
 
 SYNC_RELEASE_PR_FORCE_PUSH_WARNING = (
