@@ -584,6 +584,7 @@ class CommonConfigSchema(Schema):
     )
     notifications = fields.Nested(NotificationsSchema)
     copy_upstream_release_description = fields.Bool(dump_default=False)
+    expose_upstream_release_description = fields.Bool(dump_default=False)
     sources = fields.List(fields.Nested(SourceSchema), load_default=None)
     merge_pr_in_ci = fields.Bool(dump_default=True)
     srpm_build_deps = fields.List(fields.String(), load_default=None)

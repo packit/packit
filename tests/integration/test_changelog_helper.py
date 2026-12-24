@@ -8,6 +8,7 @@ import rpm
 from flexmock import flexmock
 
 from packit.actions import ActionName
+from packit.config import RunCommandType
 from packit.config.package_config import PackageConfig
 from packit.distgit import DistGit
 from packit.utils.changelog_helper import ChangelogHelper
@@ -261,20 +262,39 @@ def test_update_distgit_when_copy_upstream_release_description_none(
         assert "- Update to version 0.1.0" in sections.changelog
 
 
+@pytest.mark.parametrize(
+    "mode",
+    ["default", "expose", "oversized", "old-sandcastle"],
+)
 def test_update_distgit_changelog_entry_action_pass_env_vars(
     upstream,
     distgit_instance,
+    mode,
 ):
     _, downstream = distgit_instance
     package_config = upstream.package_config
     package_config.actions = {ActionName.changelog_entry: "command"}
-    upstream.local_project.git_project = (
-        flexmock()
-        .should_receive("get_release")
-        .with_args(tag_name="0.1.0", name="0.1.0")
-        .and_return(flexmock(body="Some release 0.1.0"))
-        .mock()
+    package_config.expose_upstream_release_description = mode != "default"
+    release_notes = "é" * 32769 if mode == "oversized" else "# Release\n\nNotes.\n"
+
+    if mode == "old-sandcastle":
+        sandcastle = pytest.importorskip("sandcastle.api")
+        if hasattr(sandcastle.Sandcastle, "supports_literal_env"):
+            flexmock(sandcastle.Sandcastle, supports_literal_env=False)
+        flexmock(
+            upstream.actions_handler.command_handler,
+            name=RunCommandType.sandcastle,
+        )
+
+    upstream.local_project.git_project = flexmock()
+    lookup = upstream.local_project.git_project.should_receive("get_release").with_args(
+        tag_name="0.1.0",
+        name="0.1.0",
     )
+    if mode == "default":
+        lookup.never()
+    else:
+        lookup.and_return(flexmock(body=release_notes)).once()
     expected_env = {
         "PACKIT_CONFIG_PACKAGE_NAME": "beer",
         "PACKIT_UPSTREAM_PACKAGE_NAME": "beerware",
@@ -285,13 +305,15 @@ def test_update_distgit_changelog_entry_action_pass_env_vars(
         "PACKIT_PROJECT_PREVIOUS_VERSION": "0.0.0",
         "PACKIT_SPECFILE_PATH": "beer.spec",
     }
+    if mode == "expose":
+        expected_env["PACKIT_UPSTREAM_RELEASE_DESCRIPTION"] = release_notes
     flexmock(upstream.actions_handler).should_receive(
         "get_output_from_action",
     ).with_args(
         ActionName.changelog_entry,
         env=expected_env,
     ).and_return(
-        "- entry",
+        ["- entry"],
     ).once()
 
     ChangelogHelper(upstream, downstream, package_config).update_dist_git(
@@ -299,6 +321,9 @@ def test_update_distgit_changelog_entry_action_pass_env_vars(
         full_version="0.1.0",
         resolved_bugs=["rhbz#123", "rhbz#124"],
     )
+
+    with downstream._specfile.sections() as sections:
+        assert "- entry" in sections.changelog
 
 
 def test_update_distgit_no_distgit_specfile(

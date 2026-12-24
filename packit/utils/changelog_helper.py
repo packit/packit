@@ -6,12 +6,19 @@ import re
 import shutil
 from typing import Optional
 
+from github import GithubException
+from ogr.exceptions import OgrException
+from requests.exceptions import RequestException
+
 import packit.upstream
 from packit.actions import ActionName
-from packit.config.common_package_config import MultiplePackages
+from packit.config import MultiplePackages, RunCommandType
 from packit.distgit import DistGit
 
 logger = logging.getLogger(__name__)
+
+# Leave room for the variable name and terminator under Linux's per-string limit.
+MAX_RELEASE_DESCRIPTION_BYTES = 64 * 1024
 
 
 class ChangelogHelper:
@@ -59,6 +66,7 @@ class ChangelogHelper:
         resolved_bugs: Optional[list[str]] = None,
         upstream_tag: Optional[str] = None,
         previous_version: Optional[str] = None,
+        upstream_release_description: Optional[str] = None,
     ) -> Optional[str]:
         """
         Runs changelog-entry action if present and returns string that can be
@@ -67,6 +75,7 @@ class ChangelogHelper:
         Args:
             version: version to be set in specfile
             resolved_bugs: List of bugs that are resolved by the update (e.g. [rhbz#123]).
+            upstream_release_description: Raw release notes to pass to the action.
 
         Returns:
             Changelog entry or `None` if action is not present.
@@ -79,6 +88,10 @@ class ChangelogHelper:
             "PACKIT_PROJECT_UPSTREAM_TAG": upstream_tag or "",
             "PACKIT_PROJECT_PREVIOUS_VERSION": previous_version or "",
         }
+        if upstream_release_description and self._can_expose_release_description(
+            upstream_release_description,
+        ):
+            env["PACKIT_UPSTREAM_RELEASE_DESCRIPTION"] = upstream_release_description
         messages = self.up.actions_handler.get_output_from_action(
             ActionName.changelog_entry,
             env=env,
@@ -87,6 +100,25 @@ class ChangelogHelper:
             return None
 
         return "\n".join(line.rstrip() for line in messages)
+
+    def _can_expose_release_description(self, description: str) -> bool:
+        if self.up.actions_handler.command_handler.name == RunCommandType.sandcastle:
+            from sandcastle.api import Sandcastle
+
+            if not getattr(Sandcastle, "supports_literal_env", False):
+                logger.warning("Sandcastle is too old to pass upstream release notes.")
+                return False
+
+        try:
+            valid = (
+                "\0" not in description
+                and len(description.encode()) <= MAX_RELEASE_DESCRIPTION_BYTES
+            )
+        except UnicodeEncodeError:
+            valid = False
+        if not valid:
+            logger.warning("Skipping invalid or oversized upstream release notes.")
+        return valid
 
     @staticmethod
     def sanitize_entry(entry: str) -> str:
@@ -104,6 +136,19 @@ class ChangelogHelper:
         # prepend asterisk at the start of a line with a space in order
         # not to break identification of entry boundaries
         return re.sub(r"^[*]", " *", entry, flags=re.MULTILINE)
+
+    def _get_upstream_release_description(
+        self,
+        upstream_tag: str,
+        full_version: str,
+    ) -> Optional[str]:
+        # In pull_from_upstream workflows there may be no upstream git project.
+        if not self.up.local_project or not self.up.local_project.git_project:
+            return None
+        return self.up.local_project.git_project.get_release(
+            tag_name=upstream_tag,
+            name=full_version,
+        ).body
 
     def get_changelog_entry(
         self,
@@ -130,25 +175,39 @@ class ChangelogHelper:
                 "We were not able to get the previous version from specfile in dist-git",
             )
 
+        copy_release_description = self.package_config.copy_upstream_release_description
+        expose_release_description = (
+            self.package_config.expose_upstream_release_description
+            and self.up.actions_handler.has_action(ActionName.changelog_entry)
+        )
+        release_description = None
+        if expose_release_description:
+            try:
+                release_description = self._get_upstream_release_description(
+                    upstream_tag,
+                    full_version,
+                )
+            except (OgrException, GithubException, RequestException) as ex:
+                if copy_release_description:
+                    raise
+                logger.warning("Could not fetch upstream release description: %s", ex)
+
         action_output = self.get_entry_from_action(
             version=full_version,
             resolved_bugs=resolved_bugs,
             upstream_tag=upstream_tag,
             previous_version=previous_specfile_version,
+            upstream_release_description=release_description,
         )
 
         # Remove extra newlines at the end for consistency
         comment = (action_output or default_changelog_entry).rstrip()
-        if (
-            self.package_config.copy_upstream_release_description
-            # in pull_from_upstream workflow, upstream git_project can be None
-            and self.up.local_project
-            and self.up.local_project.git_project
-        ):
-            release_description = self.up.local_project.git_project.get_release(
-                tag_name=upstream_tag,
-                name=full_version,
-            ).body
+        if copy_release_description:
+            if not expose_release_description:
+                release_description = self._get_upstream_release_description(
+                    upstream_tag,
+                    full_version,
+                )
             if release_description:
                 comment = release_description.rstrip()
 

@@ -147,6 +147,8 @@ class CommonPackageConfig:
             in source archives.
         copy_upstream_release_description: Use the GitHub release notes to update
             the changelog when proposing updates to dist-git.
+        expose_upstream_release_description: Pass upstream release notes to the
+            changelog-entry action when proposing updates to dist-git.
         sources: URLs to sources to be used during SRPM builds (source-git specific).
         merge_pr_in_ci: Whether to merge a PR in the main branch prior to building.
         srpm_build_deps: Additional dependencies needed by SRPM builds.
@@ -323,6 +325,7 @@ class CommonPackageConfig:
         skip_missing_branched_composes: bool = False,
         osh_options: Optional[OshOptionsConfig] = None,
         preserve_spec: bool = False,
+        expose_upstream_release_description: bool = False,
     ):
         self.config_file_path: Optional[str] = config_file_path
         self.specfile_path: Optional[str] = specfile_path
@@ -368,6 +371,7 @@ class CommonPackageConfig:
         self.upstream_tag_template = upstream_tag_template
         self.archive_root_dir_template = archive_root_dir_template
         self.copy_upstream_release_description = copy_upstream_release_description
+        self.expose_upstream_release_description = expose_upstream_release_description
         self.sources = sources or []
         self.merge_pr_in_ci = merge_pr_in_ci
         self.srpm_build_deps = srpm_build_deps
